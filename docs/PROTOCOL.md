@@ -41,12 +41,19 @@ binary frames and streams request bodies.
 | relay → agent | `{t:'wopen', id, path}` | A phone opened a WebSocket. |
 | agent → relay | `{t:'wopened', id}` / `{t:'werr', id, message}` | The relay queues the phone's messages until `wopened`. |
 | both | `{t:'wmsg', id, s}` / `{t:'wmsg', id, b}` | Text / binary message. |
-| both | `{t:'wclose', id, code?, reason?}` | Close one bridged socket. |
+| both | `{t:'wclose', id, code?, reason?}` | Close one bridged socket. A reason too long for a close frame (123 bytes) is cut. |
 | agent → relay | `{t:'push', id, notifications:[{token, environment, platform?, collapseId?, pushType?, priority?, payload}]}` | Ask the relay to deliver notifications. `platform: 'android'` goes to FCM (`payload: {data:{...}}`, a data-only message); anything else goes to APNs. `pushType: 'liveactivity'` sends a Live Activity update (to `<topic>.push-type.liveactivity`); `priority: 5` sends it at low priority. |
-| relay → agent | `{t:'pushed', id, results:[{token, status, reason?}]}` / `{t:'pushed', id, unsupported:true}` | Per-token outcome in frame order, or "this relay has neither an APNs nor an FCM key". A notification for a platform whose key the relay lacks comes back `{status: 0, reason: 'ApnsUnsupported' | 'FcmUnsupported'}`. |
+| relay → agent | `{t:'pushed', id, results:[{token, status, reason?}]}` / `{t:'pushed', id, unsupported:true}` | Per-token outcome in frame order, or "this relay has neither an APNs nor an FCM key". A notification for a platform whose key the relay lacks comes back `{status: 0, reason: 'ApnsUnsupported' | 'FcmUnsupported'}`. A frame with more notifications than one batch holds (64) still gets an outcome for every one of them; the ones past the batch come back `{status: 0, reason: 'BatchTooLarge'}`. |
 
 In protocol 2 the desktop may also send `hchunk` and `wmsg` as binary frames,
 and the relay sends phone WebSocket messages that way; see below.
+
+Protocol 1 puts the payload of a request body, and of a binary phone message,
+into one base64 string inside a JSON frame, so the frame has to stay inside
+the 32 MiB an agent frame may take: the base64 of 24 MiB is already 32 MiB
+before the JSON around it. The relay therefore caps a protocol-1 request
+body at 23 MiB — past that the phone gets a `413` — and a protocol-1 binary
+phone message at the same size, closing the socket with `1009`.
 
 When the agent socket closes, the relay fails in-flight requests with `502`
 and closes every bridged phone socket with `1012`, so phones redial instead of
@@ -96,9 +103,13 @@ soon as the relay has the head. Then:
 The relay keeps at most 4 MiB per request un-acknowledged, so a desktop that
 reads slowly slows the phone's upload down instead of filling the relay. A
 desktop that acknowledges nothing for `STALL_TIMEOUT_S` while the relay waits
-gets `hcancel` and the phone `504`. The 120 s wait for the response head starts
-at `hreqend`. The desktop may answer before the body ends (`hres`/`hend`); the
-relay then discards the rest. A body over the limit gets `413` and `hcancel`.
+gets `hcancel` and the phone `504`. That wait pauses while the relay itself
+holds the agent socket for a slow phone — there the acks cannot have arrived —
+and resumes when the socket drains; it gives up after five such windows, so
+a request never waits on a paused socket for good. The 120 s wait for the
+response head starts at `hreqend`. The desktop may answer before the body ends
+(`hres`/`hend`); the relay then discards the rest. A body over the limit gets
+`413` and `hcancel`.
 
 On Cloudflare the edge takes in a whole request body before a Worker runs, so
 there the desktop sees the request only once the upload is done. Protocol 2
@@ -166,6 +177,33 @@ one, never all at once.
   cannot tell; the layer above must. Alma's end-to-end encryption numbers
   every message and drops a bridged socket that misses one.
 
+## End-to-end sessions
+
+The relay parses none of what follows: the handshake and the sealed frames of
+an `alma-relay-e2e/v1` session ride inside a bridged WebSocket as opaque
+bytes. The rules below are for whoever implements the receiving end — they
+live here because the wire alone does not enforce them. The relay is the
+party E2E protects against, so a compromised one can replay, reorder or drop
+frames of an established session; nothing reaches past it into the next
+session, because every handshake derives fresh keys (#2).
+
+- Each direction has its own 64-bit frame counter, starting at 0. The sender
+  builds the AES-GCM IV for frame `n` as `4 zero bytes || n` (big-endian) and
+  prepends it to the ciphertext.
+- The receiver keeps a replay window per direction (the highest counter
+  accepted and which of the ones just below it it has seen). A frame whose
+  counter it has already accepted, or that is older than the window, is
+  dropped unread: its contents are never acted on, so a replayed `hreq`,
+  `wopen` or `wmsg` dies at the session layer and those ids need no separate
+  replay guard.
+- A gap is not an error. Frames in flight when an agent socket drops are lost
+  (see Resume), and a desktop that sealed two frames concurrently may have
+  sent them out of order; the layer above must already cope with a missing
+  frame.
+- Dropping such a frame does not end the session, so a replay costs the
+  relay nothing it can use.
+
+
 ## HTTP endpoints
 
 | Endpoint | Purpose |
@@ -173,7 +211,7 @@ one, never all at once.
 | `GET /healthz` | `{ok, edition, version, protocol}` (+ `agents` on the Node edition) |
 | `GET /agent` (WebSocket) | Desktop agents register here |
 | `ANY /c/<token>/…` | Tunneled HTTP / WebSocket traffic to one desktop |
-| `POST /turn` | Short-lived TURN credentials (`Authorization: Bearer <key or relay token>` when the relay is gated); `404` if TURN is not configured |
+| `POST /turn` | Short-lived TURN credentials (`Authorization: Bearer <key or relay token>` when the relay is gated); `404` if TURN is not configured, `502` if the mint failed. Two providers: coturn's static-auth-secret (`TURN_URLS` / `TURN_SECRET`) or Cloudflare's managed TURN (`TURN_PROVIDER=cloudflare` + a TURN key) |
 
 ## Limits
 
@@ -183,12 +221,12 @@ one, never all at once.
 | Waiting for the response head | 120 s | 120 s |
 | Agent frame | 32 MiB | 32 MiB |
 | Phone WebSocket message | 24 MiB | 24 MiB |
-| Phone bytes held before `wopened` | 4 MiB (then close `1009`) | — |
+| Phone bytes held before `wopened` | 4 MiB (then close `1009`) | 4 MiB (then close `1009`) |
 | Request bodies buffered at once (protocol 1) | 512 MB (`MAX_BUFFERED_MB`, then `503`) | per Durable Object |
 | Un-acknowledged request body (protocol 2) | 4 MiB per request | 4 MiB per request |
 | Un-acknowledged response / WebSocket bytes (protocol 3) | 1 MiB per stream (`FLOW_STREAM_WINDOW_KB`) | 1 MiB per stream (`FLOW_STREAM_WINDOW_KB`) |
 | Desktops | 10 000 (`MAX_AGENTS`, then close `1013`) | — |
-| Concurrent requests / sockets per desktop | 256 / 256 (`MAX_REQUESTS_PER_AGENT`, `MAX_SOCKETS_PER_AGENT`, then `503`) | — |
+| Concurrent requests / sockets per desktop | 256 / 256 (`MAX_REQUESTS_PER_AGENT`, `MAX_SOCKETS_PER_AGENT`, then `503`) | 256 / 256 (`MAX_REQUESTS_PER_AGENT`, `MAX_SOCKETS_PER_AGENT`, then `503`) |
 | Registering | within 10 s of connecting | — |
 
 ## Flow control (Node edition)

@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { FcmSender, deliverPush, fcmMessage, fcmResult, validateFcmNotification } from '../fcm.mjs';
+import { FCM_EARLY_RENEW_MS, FcmSender, SharedFcmSender, deliverPush, fcmMessage, fcmResult, prepareFcmNotification, sendFcm, validateFcmNotification } from '../fcm.mjs';
 
 const FCM_TOKEN = 'cXyZ12_-:APA91b' + 'Ab9'.repeat(45);
 const IOS_TOKEN = 'a'.repeat(64);
@@ -127,4 +127,73 @@ test('a relay with only one key answers the other platform as unsupported, not d
         { token: IOS_TOKEN, status: 0, reason: 'ApnsUnsupported' },
         { token: FCM_TOKEN, status: 200 },
     ]);
+});
+
+test('a frame with more notifications than one batch holds still answers for every token', async () => {
+    const many = Array.from({ length: 70 }, (_, i) => ({
+        token: 'a'.repeat(60) + i.toString(16).padStart(4, '0'),
+        environment: 'production',
+        payload: { aps: {} },
+    }));
+    const sent = [];
+    const results = await deliverPush(many, {
+        sendApns: async list => {
+            sent.push(...list);
+            return list.map(n => ({ token: n.token, status: 200 }));
+        },
+        fcm: null,
+    });
+    assert.equal(sent.length, 64); // one batch
+    assert.equal(results.length, 70); // every token of the frame gets an outcome
+    assert.deepEqual(
+        results.slice(0, 64).map(r => r.status),
+        Array(64).fill(200)
+    );
+    assert.deepEqual(
+        results.slice(64),
+        many.slice(64).map(n => ({ token: n.token, status: 0, reason: 'BatchTooLarge' }))
+    );
+});
+
+test('prepareFcmNotification matches JSON.stringify(fcmMessage(n)) byte-for-byte', () => {
+    for (const n of [android(), android({ collapseId: undefined }), android({ collapseId: 'a"b\\c' })]) {
+        const prep = prepareFcmNotification(n);
+        assert.equal(prep.error, null);
+        assert.equal(prep.body, JSON.stringify(fcmMessage(n)));
+    }
+    assert.equal(prepareFcmNotification(android({ payload: { data: { n: 1 } } })).error, 'BadPayload');
+});
+
+test('SharedFcmSender dedups bursts, reuses until early-renew window, and retries once on 401', async () => {
+    let now = 1_800_000_000_000;
+    const asks = [];
+    const shared = new SharedFcmSender({
+        projectId: 'alma-test',
+        now: () => now,
+        fetchToken: async rejected => {
+            asks.push(rejected);
+            return { token: `tok-${asks.length}`, expiresAt: now + 3600_000 };
+        },
+    });
+    assert.deepEqual(await Promise.all([shared.token(), shared.token(), shared.token()]), ['tok-1', 'tok-1', 'tok-1']);
+    assert.deepEqual(asks, [null]);
+    now += 3600_000 - FCM_EARLY_RENEW_MS - 1;
+    assert.equal(await shared.token(), 'tok-1');
+    assert.equal(await shared.refresh('stale'), 'tok-1');
+
+    // Simulate HTTP 401 triggering one refresh & retry in sendFcm.
+    const seen = [];
+    const res = await sendFcm(shared, [android()], async (_url, init) => {
+        seen.push(init.headers.authorization);
+        if (init.headers.authorization === 'Bearer tok-1') {
+            return new Response(JSON.stringify({ error: { status: 'UNAUTHENTICATED' } }), { status: 401 });
+        }
+        return new Response('{"name":"ok"}', { status: 200 });
+    });
+    assert.deepEqual(res, [{ token: FCM_TOKEN, status: 200 }]);
+    assert.deepEqual(seen, ['Bearer tok-1', 'Bearer tok-2']);
+    assert.deepEqual(asks, [null, 'tok-1']);
+
+    now += 3600_000;
+    assert.equal(await shared.token(), 'tok-3');
 });
