@@ -59,6 +59,7 @@ npx github:yetone/alma-relay
 
 然后把你的 HTTPS 域名反代到 `127.0.0.1:8787`。注意要允许 WebSocket，并关闭响应
 缓冲（nginx 和 Caddy 的配置示例见[英文 README](README.md#option-c-behind-your-own-reverse-proxy)）。
+nginx 还要加上 `access_log off;`：请求路径里带着路由令牌，不该留在访问日志里。
 
 用 `curl https://relay.example.com/healthz` 检查是否正常运行。
 
@@ -66,7 +67,7 @@ npx github:yetone/alma-relay
 
 1. 在桌面端打开 **设置 → 远程访问**。
 2. 点 **使用自建中继**，填入中继的 `https://` 地址，再点 **使用此中继**。
-3. 如果中继设置了密钥（见下文），把它粘贴到 **Alma 账号 → 手动粘贴令牌**。
+3. 如果中继设置了密钥（见下文），把它填到地址下方的 **注册密钥** 一栏。
 4. 用手机上的 Alma 扫描配对二维码。
 
 手机端不需要任何设置，配对链接里已经带着中继地址。切换中继之前配对过的手机，
@@ -80,7 +81,7 @@ npx github:yetone/alma-relay
 
 | 变量 | 作用 |
 | --- | --- |
-| `RELAY_REGISTRATION_KEY` | 共享密钥。桌面端必须带上它才能注册，在 Alma 里粘贴到令牌处即可。 |
+| `RELAY_REGISTRATION_KEY` | 共享密钥。桌面端必须带上它才能注册，在 Alma 里填到“注册密钥”一栏即可。 |
 | `RELAY_TOKEN_SECRET` | 改用按用户签发的令牌，适合一个中继给团队共用（见下文）。设置后优先于 `RELAY_REGISTRATION_KEY`。 |
 | `RELAY_TOKEN_MESSAGE` | 桌面端没有有效令牌时收到的提示，比如告诉对方去哪儿领令牌（默认 `A valid relay token is required`）。 |
 | `PORT` / `HOST` | 监听地址（Node 版默认 `8787` / `0.0.0.0`）。 |
@@ -198,6 +199,8 @@ provider，变量相同。
   中继自己发出的明文请求。
 - **中继上没有可偷的东西。** 中继按 `sha256(路由令牌)` 转发，路由令牌又是从
   连接码单向推导出来的。连接码、令牌和通信内容都不会写入磁盘或日志。
+  但反向代理的访问日志会记下请求路径（`/c/<路由令牌>/…`；关闭端到端加密时就是
+  连接码本身），请像上面那样为中继的域名关掉它。
 - **一定要通过 HTTPS 提供服务。** 端到端加密已经保护了内容，TLS 还能保护路由
   元数据。
 - 连接码相当于你电脑的密码。在远程访问设置里重新生成连接码，就能让所有已配对的

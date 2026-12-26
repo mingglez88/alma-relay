@@ -70,6 +70,8 @@ and responses must not be buffered:
 
 ```nginx
 location / {
+    # Request paths carry the routing token: keep them out of the log.
+    access_log off;
     proxy_pass http://127.0.0.1:8787;
     proxy_http_version 1.1;
     proxy_set_header Upgrade $http_upgrade;
@@ -101,8 +103,8 @@ Check it with `curl https://relay.example.com/healthz`.
 1. On the desktop, open **Settings → Remote Access**.
 2. Click **Use a self-hosted relay**, enter your relay's `https://` address,
    and click **Use this relay**.
-3. If your relay requires a key (see below), paste it under **Alma account →
-   Paste a token manually**.
+3. If your relay requires a key (see below), enter it in the **Registration
+   key** field under the address.
 4. Scan the pairing QR code with the Alma app on your phone.
 
 The phone doesn't need any setup: the pairing link carries the relay address.
@@ -116,7 +118,7 @@ settings) on Cloudflare. All of them are optional.
 
 | Variable | Meaning |
 | --- | --- |
-| `RELAY_REGISTRATION_KEY` | A shared key desktops must present before they can register. Paste it into Alma as the token. |
+| `RELAY_REGISTRATION_KEY` | A shared key desktops must present before they can register. Enter it in Alma as the registration key. |
 | `RELAY_TOKEN_SECRET` | Use per-user signed tokens instead of a shared key. Useful when you run one relay for a team (see below). Takes precedence over `RELAY_REGISTRATION_KEY`. |
 | `RELAY_TOKEN_MESSAGE` | What a desktop without a valid relay token is told, e.g. how to get one (default: `A valid relay token is required`). |
 | `PORT` / `HOST` | Listen address (Node: `8787` / `0.0.0.0`). |
@@ -244,7 +246,10 @@ provider too, with the same variables.
   sent by the relay itself.
 - **Nothing to steal.** The relay routes by `sha256(routing token)`, and the
   routing token is a one-way derivation of the code. Codes, tokens and
-  traffic are never written to disk or logs.
+  traffic are never written to disk or logs. Your reverse proxy might: its
+  access log records request paths (`/c/<routing token>/…`, or the connect
+  code itself when end-to-end encryption is off), so switch it off for the
+  relay's hostname, as in the nginx example above.
 - **Always serve it over HTTPS.** E2E protects the content either way, but TLS
   also hides the routing metadata.
 - The connect code is a password for your desktop. Regenerate it in
