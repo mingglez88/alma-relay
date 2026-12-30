@@ -54,6 +54,10 @@ import {
     negotiateProtocol,
     parseClientPath,
     PROTOCOL,
+    SIGN_IN_EXPIRED,
+    SIGN_IN_HEADER,
+    SIGN_IN_MARK_MS,
+    offlineBody,
     sanitizeCloseCode,
     streamWindow,
     turnCredentials,
@@ -308,6 +312,17 @@ const agents = new Map();
 /** Bytes of phone request bodies held in memory right now (see MAX_BUFFERED). */
 let bufferedBodies = 0;
 
+/** tokenHash -> when its desktop was last refused for a sign-in that ran out (see SIGN_IN_HEADER). */
+const expiredSignIns = new Map();
+const EXPIRED_SIGN_INS_MAX = 10_000;
+
+function noteSignInExpired(tokenHash) {
+    if (!expiredSignIns.delete(tokenHash) && expiredSignIns.size >= EXPIRED_SIGN_INS_MAX) expiredSignIns.delete(expiredSignIns.keys().next().value);
+    expiredSignIns.set(tokenHash, Date.now()); // at the end: the oldest goes first
+}
+
+const signInExpired = tokenHash => Date.now() - (expiredSignIns.get(tokenHash) ?? -Infinity) < SIGN_IN_MARK_MS;
+
 const sha256 = s => createHash('sha256').update(s).digest('hex');
 
 const SEND_BIN = Object.freeze({ binary: true });
@@ -315,7 +330,9 @@ const SEND_TXT = Object.freeze({ binary: false });
 const ROOT_BODY = `Alma relay ${VERSION} is running.\nUse this address in Alma → Settings → Remote Access → Use a self-hosted relay.\n`;
 const JSON_CORS_HEADERS = Object.freeze({ 'content-type': 'application/json', 'access-control-allow-origin': '*' });
 const TEXT_HEADERS = Object.freeze({ 'content-type': 'text/plain; charset=utf-8' });
-const OFFLINE_BODY = JSON.stringify({ error: 'Desktop is offline or the connect code is invalid' });
+const OFFLINE_BODY = offlineBody(false);
+const EXPIRED_BODY = offlineBody(true);
+const EXPIRED_HEADERS = Object.freeze({ ...JSON_CORS_HEADERS, [SIGN_IN_HEADER]: SIGN_IN_EXPIRED });
 const NOT_FOUND_BODY = JSON.stringify({ error: 'Not found' });
 const decodedFrame = { kind: 0, id: '', data: null };
 
@@ -886,10 +903,12 @@ const server = createServer((req, res) => {
         return;
     }
 
-    const agent = liveAgent(sha256(parsed.code));
+    const tokenHash = sha256(parsed.code);
+    const agent = liveAgent(tokenHash);
     if (!agent) {
-        res.writeHead(502, JSON_CORS_HEADERS);
-        res.end(OFFLINE_BODY);
+        const expired = signInExpired(tokenHash);
+        res.writeHead(502, expired ? EXPIRED_HEADERS : JSON_CORS_HEADERS);
+        res.end(expired ? EXPIRED_BODY : OFFLINE_BODY);
         return;
     }
     // Protocol 1 carries the body base64 inside one hreq frame; past
@@ -1100,8 +1119,8 @@ function liveAgent(tokenHash) {
     return agent && !agent.away ? agent : null;
 }
 
-function refuseUpgrade(socket, status) {
-    socket.write(`HTTP/1.1 ${status}\r\nconnection: close\r\ncontent-length: 0\r\n\r\n`);
+function refuseUpgrade(socket, status, header = '') {
+    socket.write(`HTTP/1.1 ${status}\r\n${header}connection: close\r\ncontent-length: 0\r\n\r\n`);
     socket.destroy();
 }
 
@@ -1119,8 +1138,9 @@ server.on('upgrade', (req, socket, head) => {
     }
     const parsed = parseClientPath(url);
     if (parsed) {
-        const agent = liveAgent(sha256(parsed.code));
-        if (!agent) return refuseUpgrade(socket, '502 Bad Gateway');
+        const tokenHash = sha256(parsed.code);
+        const agent = liveAgent(tokenHash);
+        if (!agent) return refuseUpgrade(socket, '502 Bad Gateway', signInExpired(tokenHash) ? `${SIGN_IN_HEADER}: ${SIGN_IN_EXPIRED}\r\n` : '');
         if (MAX_SOCKETS_PER_AGENT && agent.sockets.size >= MAX_SOCKETS_PER_AGENT) return refuseUpgrade(socket, '503 Service Unavailable');
         clientWss.handleUpgrade(req, socket, head, ws => handleClientSocket(ws, agent, parsed.rest));
         return;
@@ -1141,6 +1161,7 @@ function handleAgent(ws) {
         registering = true;
         const auth = await authorize(env, frame.key);
         if (!auth.ok) {
+            if (auth.expired && isTokenHash(frame.tokenHash) && !liveAgent(frame.tokenHash)) noteSignInExpired(frame.tokenHash);
             ws.send(JSON.stringify({ t: 'error', message: auth.message }));
             ws.close(auth.code, auth.reason);
             return;
@@ -1184,6 +1205,7 @@ function handleAgent(ws) {
             } catch {}
         }
         agents.set(frame.tokenHash, agent);
+        expiredSignIns.delete(frame.tokenHash);
         ws.send(
             JSON.stringify({
                 t: 'registered',

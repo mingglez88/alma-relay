@@ -213,6 +213,29 @@ session, because every handshake derives fresh keys (#2).
 | `ANY /c/<token>/…` | Tunneled HTTP / WebSocket traffic to one desktop |
 | `POST /turn` | Short-lived TURN credentials (`Authorization: Bearer <key or relay token>` when the relay is gated); `404` if TURN is not configured, `502` if the mint failed. Two providers: coturn's static-auth-secret (`TURN_URLS` / `TURN_SECRET`) or Cloudflare's managed TURN (`TURN_PROVIDER=cloudflare` + a TURN key) |
 
+### No desktop in the tunnel
+
+`ANY /c/<token>/…` is a `502` while no desktop is registered under that token,
+WebSocket upgrades included. Since 1.10.0 a relay with signed tokens
+(`RELAY_TOKEN_SECRET`) also says when the desktop's sign-in is the reason:
+
+```
+HTTP/1.1 502 Bad Gateway
+x-alma-desktop-sign-in: expired
+
+{"error":"The desktop's sign-in to this relay has expired. …","code":"desktop_sign_in_expired"}
+```
+
+It is there when the last `register` for this tunnel carried a token the relay
+did sign and that has only run out. A missing, foreign or forged token never
+sets it, the answer names no account, and it takes the connect code's token to
+ask. A successful `register` clears it, and it lapses after 30 days (Node
+edition: also when the relay restarts, until the desktop's next try). Over
+plain HTTP the JSON body carries `code` as well; a refused upgrade on the Node
+edition has no body. Phones should tell the user to sign in again on the
+computer, since nothing about their own network is wrong. Relays before 1.10.0
+send the plain `502`.
+
 ## Limits
 
 | | Node | Cloudflare |

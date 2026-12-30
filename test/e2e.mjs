@@ -321,6 +321,46 @@ function mintToken(secret, claims) {
     return `${input}.${createHmac('sha256', secret).update(input).digest('base64url')}`;
 }
 
+/** What a phone is told about a tunnel: over HTTP and on a WebSocket upgrade. */
+async function phoneTold(origin, code) {
+    const res = await fetch(`${origin}/c/${code}/api/health`);
+    const body = await res.json().catch(() => ({}));
+    const post = await fetch(`${origin}/c/${code}/api/echo`, { method: 'POST', body: 'x' });
+    await post.body?.cancel();
+    const up = await streamingUpload(`${origin}/c/${code}/api/upload`, 64 * 1024).response;
+    const upgrade = await new Promise(resolve => {
+        const ws = new WebSocket(`${origin.replace(/^http/, 'ws')}/c/${code}/__alma_e2e__`);
+        ws.on('unexpected-response', (req, r) => {
+            r.resume();
+            resolve(`${r.statusCode}:${r.headers['x-alma-desktop-sign-in'] || ''}`);
+            req.destroy();
+        });
+        ws.on('open', () => {
+            resolve('open');
+            ws.close();
+        });
+        ws.on('error', () => resolve('error'));
+    });
+    return {
+        http: `${res.status}:${res.headers.get('x-alma-desktop-sign-in') || ''}:${body.code || ''}`,
+        post: `${post.status}:${post.headers.get('x-alma-desktop-sign-in') || ''}`,
+        chunked: up.status === 502 ? `502:${/desktop_sign_in_expired/.test(up.body) ? 'expired' : ''}` : String(up.status),
+        upgrade,
+    };
+}
+const EXPIRED_TOLD = JSON.stringify({ http: '502:expired:desktop_sign_in_expired', post: '502:expired', chunked: '502:expired', upgrade: '502:expired' });
+const OFFLINE_TOLD = JSON.stringify({ http: '502::', post: '502:', chunked: '502:', upgrade: '502:' });
+/** The mark is written after the refusal is sent: ask until it is there. */
+async function toldExpired(origin, code) {
+    let told = '';
+    for (let i = 0; i < 20 * SLACK; i++) {
+        told = JSON.stringify(await phoneTold(origin, code));
+        if (told === EXPIRED_TOLD) break;
+        await sleep(50);
+    }
+    return told;
+}
+
 // ---------------------------------------------------------------------------
 // Suite 1: an open relay — the tunnel itself, once with a protocol-1 desktop
 // (one that never mentions `proto`) and once with a protocol-2 desktop
@@ -845,6 +885,36 @@ if (!EXTERNAL) {
         const gone = await fetch(`${relay.origin}/c/${newCode()}/api/health`);
         check('with a location hint, an unknown code → 502', gone.status === 502, `status=${gone.status}`);
         agent.close();
+
+        // A desktop whose sign-in ran out: the phone is told, and only then.
+        const OLD = newCode();
+        const expiredKey = mintToken(SECRET, { sub: 'u1', aud: 'alma-relay', exp: now - 10 });
+        const goodKey = mintToken(SECRET, { sub: 'u1', aud: 'alma-relay', exp: now + 600 });
+        for (const [what, key] of [
+            ['no token', undefined],
+            ['a token signed with another secret', mintToken('wrong', { sub: 'u1', aud: 'alma-relay', exp: now - 10 })],
+            ['a token for another audience', mintToken(SECRET, { sub: 'u1', aud: 'other', exp: now - 10 })],
+        ]) {
+            await rejectedWith({ relay: relay.origin, code: OLD, key });
+            await sleep(100);
+            const told = JSON.stringify(await phoneTold(relay.origin, OLD));
+            check(`a desktop refused for ${what}: the phone hears a plain 502`, told === OFFLINE_TOLD, told);
+        }
+        await rejectedWith({ relay: relay.origin, code: OLD, key: expiredKey });
+        const told = await toldExpired(relay.origin, OLD);
+        check('a desktop refused for a token that ran out: the phone is told so', told === EXPIRED_TOLD, told);
+        const other = JSON.stringify(await phoneTold(relay.origin, newCode()));
+        check('…only on its own tunnel', other === OFFLINE_TOLD, other);
+        const back = await connected({ relay: relay.origin, code: OLD, key: goodKey });
+        const online = await fetch(`${relay.origin}/c/${OLD}/api/health`);
+        check('…and once signed in again it is reached', online.status === 200, `status=${online.status}`);
+        // Someone with an old token of their own can't speak for a desktop that is here.
+        await rejectedWith({ relay: relay.origin, code: OLD, key: expiredKey });
+        await sleep(100);
+        back.close();
+        await sleep(300);
+        const after = JSON.stringify(await phoneTold(relay.origin, OLD));
+        check('…after which going offline is a plain 502 again', after === OFFLINE_TOLD, after);
     } catch (e) {
         check('suite: relay tokens', false, e.stack);
         if (relay.log) console.log(relay.log());
@@ -953,6 +1023,37 @@ if (EDITION === 'cloudflare') {
         if (relay.log) console.log(relay.log());
     } finally {
         relay.stop();
+    }
+
+    // The same with signed tokens: a region that refused the desktop is
+    // found from any other, and forgets it once the desktop is back anywhere.
+    const SECRET = randomBytes(24).toString('hex');
+    const now = Math.floor(Date.now() / 1000);
+    const signed = await startRelay({ LOCATION_HINT: 'auto', DEFAULT_LOCATION_HINT: 'apac', RELAY_TOKEN_SECRET: SECRET }, { main: 'test/legacy-worker.mjs' });
+    try {
+        const expiredKey = mintToken(SECRET, { sub: 'u1', aud: 'alma-relay', exp: now - 10 });
+        const goodKey = mintToken(SECRET, { sub: 'u1', aud: 'alma-relay', exp: now + 600 });
+        for (const [where, agentQuery] of [
+            ['weur', '&hint=weur'],
+            ['apac', '&hint=apac'],
+            ['the un-hinted tunnel', '&legacy=1'],
+        ]) {
+            const CODE = newCode();
+            await rejectedWith({ relay: signed.origin, code: CODE, key: expiredKey, agentQuery });
+            const told = await toldExpired(signed.origin, CODE);
+            check(`auto: a sign-in that ran out in ${where} reaches the phone`, told === EXPIRED_TOLD, told);
+            const back = await connected({ relay: signed.origin, code: CODE, key: goodKey, agentQuery: '&hint=wnam', proto: 3 });
+            await sleep(300);
+            back.close();
+            await sleep(300);
+            const after = JSON.stringify(await phoneTold(signed.origin, CODE));
+            check(`auto: …and ${where} forgets it once the desktop registered in wnam`, after === OFFLINE_TOLD, after);
+        }
+    } catch (e) {
+        check('suite: auto multi-region sign-in', false, e.stack);
+        if (signed.log) console.log(signed.log());
+    } finally {
+        signed.stop();
     }
 }
 

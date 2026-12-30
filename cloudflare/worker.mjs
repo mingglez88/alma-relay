@@ -10,8 +10,9 @@
 // WebSocket Hibernation API, so an idle pairing costs ~nothing: the runtime
 // auto-answers the agent's keepalive pings without waking the DO.
 //
-// Free-plan friendly: SQLite-backed DO class. The only storage write is the
-// shared APNs provider token, once per TOKEN_TTL_MS (see apnsTokens).
+// Free-plan friendly: SQLite-backed DO class. The storage writes are the
+// shared APNs provider token, once per TOKEN_TTL_MS (see apnsTokens), and a
+// refused desktop's sign-in mark, at most once a day (see noteSignInExpired).
 
 import { DurableObject } from 'cloudflare:workers';
 import { SharedApnsToken, apnsSignerFromEnv, apnsTopic, sendWithFetch } from '../apns.mjs';
@@ -22,6 +23,9 @@ import {
     AckBatcher,
     BODY_SLICE,
     PROTOCOL,
+    SIGN_IN_EXPIRED,
+    SIGN_IN_HEADER,
+    SIGN_IN_MARK_MS,
     VERSION,
     ackEagerForWindow,
     authorize,
@@ -40,6 +44,7 @@ import {
     formatHreqend,
     isTokenHash,
     negotiateProtocol,
+    offlineBody,
     parseClientPath,
     sanitizeCloseCode,
     selectLocationHint,
@@ -96,13 +101,17 @@ const json = (status, obj) => new Response(JSON.stringify(obj), { status, header
 // Marks the "no desktop in this tunnel" answer, so the worker can tell it
 // from a 502 the desktop itself sent (see legacy tunnels below).
 const OFFLINE_HEADER = 'x-alma-tunnel-offline';
-const OFFLINE_BODY = JSON.stringify({ error: 'Desktop is offline or the connect code is invalid' });
+const OFFLINE_BODY = offlineBody(false);
 const OFFLINE_HEADERS = Object.freeze({
     'content-type': 'application/json',
     'access-control-allow-origin': '*',
     [OFFLINE_HEADER]: '1',
 });
-const offline = () => new Response(OFFLINE_BODY, { status: 502, headers: OFFLINE_HEADERS });
+const EXPIRED_BODY = offlineBody(true);
+const EXPIRED_HEADERS = Object.freeze({ ...OFFLINE_HEADERS, [SIGN_IN_HEADER]: SIGN_IN_EXPIRED });
+/** The 502; `expired` when the desktop's sign-in is why (see SIGN_IN_HEADER). */
+const offline = (expired = false) => new Response(expired ? EXPIRED_BODY : OFFLINE_BODY, { status: 502, headers: expired ? EXPIRED_HEADERS : OFFLINE_HEADERS });
+const saysExpired = res => res.headers.get(SIGN_IN_HEADER) === SIGN_IN_EXPIRED;
 
 const INTERNAL_ORIGIN = 'https://tunnel';
 function pathAndQuery(rawUrl) {
@@ -216,7 +225,8 @@ export default {
         const length = Number(request.headers.get('content-length'));
         if (request.body && !(length > 0 && length <= SMALL_BODY)) {
             const probe = await tunnel.fetch(new Request('https://tunnel/', { headers: { 'x-alma-tunnel-role': 'probe' } }));
-            return (probe.headers.has(OFFLINE_HEADER) ? legacy : tunnel).fetch(clientRequest(target, request));
+            if (!probe.headers.has(OFFLINE_HEADER)) return tunnel.fetch(clientRequest(target, request));
+            return eitherExpired(probe, await legacy.fetch(clientRequest(target, request)));
         }
 
         // The request may go to two tunnels, so read its body once up front
@@ -230,9 +240,16 @@ export default {
         }
         const response = await tunnel.fetch(clientRequest(target, init));
         if (!response.headers.has(OFFLINE_HEADER)) return response;
-        return legacy.fetch(clientRequest(target, init));
+        return eitherExpired(response, await legacy.fetch(clientRequest(target, init)));
     },
 };
+
+/** `last`, unless it only says "offline" where `first` (offline too) knew why. */
+function eitherExpired(first, last) {
+    if (!saysExpired(first) || !last.headers.has(OFFLINE_HEADER) || saysExpired(last)) return last;
+    last.body?.cancel?.().catch(() => {});
+    return offline(true);
+}
 
 function clientRequest(target, init) {
     const fwd = new Request(target, init);
@@ -349,25 +366,27 @@ function routeCacheEvict(ctx, origin, th) {
 async function probeHintOnline(env, th, hint) {
     const res = await tunnelWithHint(env, th, hint).fetch(new Request('https://tunnel/', { headers: { 'x-alma-tunnel-role': 'probe' } }));
     res.body?.cancel?.().catch(() => {});
-    if (res.headers.has(OFFLINE_HEADER)) {
-        throw new Error('offline');
-    }
+    if (res.headers.has(OFFLINE_HEADER)) throw offlineError(res);
     return hint;
 }
 
-/** Races fallback region probes in parallel; returns first online hint, or null. */
+const offlineError = res => Object.assign(new Error('offline'), { expired: saysExpired(res) });
+/** Whether any region of a lost race (Promise.any's AggregateError) knew the desktop's sign-in had run out. */
+const anyExpired = err => !!err?.errors?.some(e => e?.expired);
+
+/** Races fallback region probes in parallel; {hint} of the first one online, or {hint: null, expired}. */
 async function firstOnlineHint(env, th, hints) {
-    if (hints.length === 0) return null;
+    if (hints.length === 0) return { hint: null, expired: false };
     try {
-        return await Promise.any(hints.map(h => probeHintOnline(env, th, h)));
-    } catch {
-        return null;
+        return { hint: await Promise.any(hints.map(h => probeHintOnline(env, th, h))), expired: false };
+    } catch (err) {
+        return { hint: null, expired: anyExpired(err) };
     }
 }
 
-/** Races safe read-only GET/HEAD requests across fallback regions in 1 RTT instead of probe + fetch (2 RTTs). */
+/** Races safe read-only GET/HEAD requests across fallback regions in 1 RTT instead of probe + fetch (2 RTTs). {res: null, expired} when none is online. */
 async function firstOnlineResponse(env, th, hints, target, init) {
-    if (hints.length === 0) return null;
+    if (hints.length === 0) return { res: null, expired: false };
     let won = false;
     try {
         return await Promise.any(
@@ -375,14 +394,14 @@ async function firstOnlineResponse(env, th, hints, target, init) {
                 const res = await tunnelWithHint(env, th, hint).fetch(clientRequest(target, init));
                 if (won || res.headers.has(OFFLINE_HEADER)) {
                     res.body?.cancel?.().catch(() => {});
-                    throw new Error(won ? 'lost' : 'offline');
+                    throw won ? new Error('lost') : offlineError(res);
                 }
                 won = true;
                 return { hint, res };
             })
         );
-    } catch {
-        return null;
+    } catch (err) {
+        return { res: null, expired: anyExpired(err) };
     }
 }
 
@@ -408,8 +427,8 @@ async function routeAutoClient(env, ctx, origin, request, th, target) {
             return tunnelWithHint(env, th, primary).fetch(clientRequest(target, request));
         }
         routeCacheEvict(ctx, origin, th);
-        const winner = await firstOnlineHint(env, th, fallbacks);
-        if (winner === null) return offline();
+        const { hint: winner, expired } = await firstOnlineHint(env, th, fallbacks);
+        if (winner === null) return offline(expired || saysExpired(primaryProbe));
         routeCacheStore(ctx, origin, th, winner);
         return tunnelWithHint(env, th, winner).fetch(clientRequest(target, request));
     }
@@ -429,14 +448,16 @@ async function routeAutoClient(env, ctx, origin, request, th, target) {
     const isUpgrade = (request.headers.get('upgrade') || '').toLowerCase() === 'websocket';
     if (!isUpgrade && (request.method === 'GET' || request.method === 'HEAD')) {
         const hit = await firstOnlineResponse(env, th, fallbacks, target, init);
-        if (!hit) return response;
+        if (!hit.res && (!hit.expired || saysExpired(response))) return response;
         response.body?.cancel?.().catch(() => {});
+        if (!hit.res) return offline(true);
         routeCacheStore(ctx, origin, th, hit.hint);
         return hit.res;
     }
-    const winner = await firstOnlineHint(env, th, fallbacks);
-    if (winner === null) return response;
+    const { hint: winner, expired } = await firstOnlineHint(env, th, fallbacks);
+    if (winner === null && (!expired || saysExpired(response))) return response;
     response.body?.cancel?.().catch(() => {});
+    if (winner === null) return offline(true);
     routeCacheStore(ctx, origin, th, winner);
     return tunnelWithHint(env, th, winner).fetch(clientRequest(target, init));
 }
@@ -522,6 +543,9 @@ export class TunnelDO extends DurableObject {
         this._clientByWs = new WeakMap(); // ws -> { ws, id, idBytes, agentClosed }
         this._lastClient = null; // single-slot MRU client lookup cache for hot single-socket E2E traffic
         this._alarmSet = false;
+        // When a desktop was last refused here for a sign-in that ran out
+        // (ms), 0 if never; undefined until read from storage.
+        this._signInExpiredAt = undefined;
         // Protocol 3: response body / WebSocket bytes acknowledged per stream.
         // Eager threshold scales with FLOW_STREAM_WINDOW_KB (up to 512 KiB) to cut control frames.
         this.streamWin = streamWindow(env.FLOW_STREAM_WINDOW_KB);
@@ -792,7 +816,7 @@ export class TunnelDO extends DurableObject {
     async fetch(request) {
         const role = request.headers.get('x-alma-tunnel-role');
         if (role === 'agent') return this.acceptAgent();
-        if (role === 'probe') return this.agentInfo() ? new Response(null, { status: 204 }) : offline();
+        if (role === 'probe') return this.agentInfo() ? new Response(null, { status: 204 }) : this.offlineAnswer();
         if (role === 'evict') return this.handleEvict(Number(request.headers.get('x-alma-evict-at') || 0));
         if (role === 'client') {
             if ((request.headers.get('upgrade') || '').toLowerCase() === 'websocket') {
@@ -803,8 +827,40 @@ export class TunnelDO extends DurableObject {
         return json(400, { error: 'Bad tunnel request' });
     }
 
+    async signInExpiredAt() {
+        if (this._signInExpiredAt === undefined) this._signInExpiredAt = Number(await this.ctx.storage.get('signInExpiredAt').catch(() => 0)) || 0;
+        return this._signInExpiredAt;
+    }
+
+    /** The 502 for a phone, with the reason when the desktop's sign-in is why. */
+    async offlineAnswer() {
+        const at = await this.signInExpiredAt();
+        return offline(at > 0 && Date.now() - at < SIGN_IN_MARK_MS);
+    }
+
+    /**
+     * This tunnel's desktop came with a token that has run out. Kept in
+     * storage, as the object is gone from memory long before the phone asks;
+     * written at most once a day however often the desktop tries.
+     */
+    async noteSignInExpired() {
+        const at = await this.signInExpiredAt();
+        if (Date.now() - at < 24 * 3600 * 1000) return;
+        this._signInExpiredAt = Date.now();
+        await this.ctx.storage.put('signInExpiredAt', this._signInExpiredAt).catch(() => {});
+        console.log('[relay] agent refused: its sign-in has expired');
+    }
+
+    /** The desktop is signed in again (here, or in another region). */
+    async clearSignInExpired() {
+        if ((await this.signInExpiredAt()) === 0) return;
+        this._signInExpiredAt = 0;
+        await this.ctx.storage.delete('signInExpiredAt').catch(() => {});
+    }
+
     /** Cross-region takeover in `LOCATION_HINT=auto` mode: close older agent (4000) & drop parked phones. */
     handleEvict(evictAt) {
+        this.ctx.waitUntil(this.clearSignInExpired());
         let evicted = false;
         for (const ws of this.ctx.getWebSockets('agent')) {
             const att = ws.deserializeAttachment() || {};
@@ -847,7 +903,7 @@ export class TunnelDO extends DurableObject {
 
     acceptClientSocket(request) {
         const agent = this.agentSocket();
-        if (!agent) return offline();
+        if (!agent) return this.offlineAnswer();
 
         // The Node edition caps the bridged sockets one desktop may have
         // (MAX_SOCKETS_PER_AGENT, refused with 503 at the door). Without a
@@ -878,7 +934,7 @@ export class TunnelDO extends DurableObject {
 
     async tunnelHttp(request) {
         const agent = this.agentInfo();
-        if (!agent) return offline();
+        if (!agent) return this.offlineAnswer();
 
         const path = pathAndQuery(request.url);
         const id = this.nextId('h');
@@ -1248,6 +1304,14 @@ export class TunnelDO extends DurableObject {
         // Access gate: a signed relay token (RELAY_TOKEN_SECRET), a shared
         // key (RELAY_REGISTRATION_KEY), or open — see shared.mjs.
         const auth = await authorize(this.env, frame.key);
+        // The DO is named by the token hash (after an optional
+        // `<hint>:` prefix), so a mismatched register frame means the
+        // agent dialled the wrong tunnel.
+        const fullName = String(this.ctx.id.name || '');
+        const colon = fullName.indexOf(':');
+        const myHint = colon > 0 ? fullName.slice(0, colon) : '';
+        const myHash = colon > 0 ? fullName.slice(colon + 1) : fullName;
+        if (auth.expired && frame.tokenHash === myHash && !this.agentInfo()) this.ctx.waitUntil(this.noteSignInExpired());
         // The socket may have gone away while the gate was checked.
         if (ws.readyState !== WebSocket.OPEN) return;
         if (!auth.ok) {
@@ -1256,13 +1320,6 @@ export class TunnelDO extends DurableObject {
             return;
         }
         const account = auth.subject;
-        // The DO is named by the token hash (after an optional
-        // `<hint>:` prefix), so a mismatched register frame means the
-        // agent dialled the wrong tunnel.
-        const fullName = String(this.ctx.id.name || '');
-        const colon = fullName.indexOf(':');
-        const myHint = colon > 0 ? fullName.slice(0, colon) : '';
-        const myHash = colon > 0 ? fullName.slice(colon + 1) : fullName;
         if (frame.tokenHash !== myHash) {
             ws.send(JSON.stringify({ t: 'error', message: 'Token hash mismatch' }));
             ws.close(4002, 'Token hash mismatch');
@@ -1305,6 +1362,7 @@ export class TunnelDO extends DurableObject {
         const registeredAt = Date.now();
         ws.serializeAttachment({ role: 'agent', registered: true, account, proto, resume: !!resume, registeredAt });
         this._agent = { ws, proto, resume: !!resume, account, registeredAt };
+        this.ctx.waitUntil(this.clearSignInExpired());
         // Clear any pending resume-grace alarm without touching DO storage on fresh registrations.
         if (this._alarmSet || parked || (resumed && resumed.length > 0)) {
             this._alarmSet = false;

@@ -9,6 +9,7 @@ import {
     BODY_WINDOW,
     MIN_BODY_WINDOW,
     ackEagerForWindow,
+    authorize,
     b64decode,
     b64encode,
     bodyWindow,
@@ -77,6 +78,20 @@ describe('WebCrypto key caching & rotation', () => {
         assert.equal(await verifyRelayToken(tokA, 'secret-B'), null);
         assert.equal((await verifyRelayToken(tokB, 'secret-B'))?.sub, 'u2');
         assert.equal((await verifyRelayToken(tokA, 'secret-A'))?.sub, 'u1');
+    });
+
+    it('tells a token that has only run out from one it never signed', async () => {
+        const now = Math.floor(Date.now() / 1000);
+        const env = { RELAY_TOKEN_SECRET: 'secret-A' };
+        const of = (secret, claims) => authorize(env, signJwt(secret, { sub: 'u1', aud: 'alma-relay', ...claims }));
+        const old = await of('secret-A', { exp: now - 10 });
+        assert.deepEqual([old.ok, old.code, old.expired], [false, 4401, true]);
+        assert.equal((await of('secret-A', { exp: now + 600 })).ok, true);
+        assert.equal((await of('secret-B', { exp: now - 10 })).expired, false);
+        assert.equal((await of('secret-A', { exp: now - 10, aud: 'other' })).expired, false);
+        assert.equal((await of('secret-A', { exp: now - 10, sub: '' })).expired, false);
+        assert.equal((await authorize(env, undefined)).expired, false);
+        assert.equal(await verifyRelayToken(signJwt('secret-A', { sub: 'u1', aud: 'alma-relay', exp: now - 10 }), 'secret-A'), null);
     });
 
     it('invalidates cached TURN HMAC-SHA1 key when secret rotates', async () => {

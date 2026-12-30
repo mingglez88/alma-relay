@@ -2,7 +2,7 @@
 // Everything here uses WebCrypto + standard globals, so it runs unchanged in
 // Node >= 20 and inside a Worker.
 
-export const VERSION = '1.9.0';
+export const VERSION = '1.10.0';
 
 // ---------------------------------------------------------------------------
 // Agent protocol versions (docs/PROTOCOL.md).
@@ -486,6 +486,12 @@ async function relayVerifyKey(secret) {
 
 /** Returns the token's claims if it is valid, unexpired and for this relay; else null. */
 export async function verifyRelayToken(token, secret) {
+    const read = await readRelayToken(token, secret);
+    return read && !read.expired ? read.claims : null;
+}
+
+/** {claims, expired} of a token this relay's secret signed; null for any other. */
+async function readRelayToken(token, secret) {
     try {
         const parts = String(token || '').split('.');
         if (parts.length !== 3) return null;
@@ -496,10 +502,9 @@ export async function verifyRelayToken(token, secret) {
         if (header.alg !== 'HS256') return null;
         const claims = JSON.parse(textDecoder.decode(b64urlDecode(parts[1])));
         if (claims.aud !== RELAY_AUDIENCE) return null;
-        // RFC 7519: the current time must be strictly before exp.
-        if (typeof claims.exp === 'number' && claims.exp <= Math.floor(Date.now() / 1000)) return null;
         if (!claims.sub) return null;
-        return claims;
+        // RFC 7519: the current time must be strictly before exp.
+        return { claims, expired: typeof claims.exp === 'number' && claims.exp <= Math.floor(Date.now() / 1000) };
     } catch {
         return null;
     }
@@ -511,19 +516,43 @@ export async function verifyRelayToken(token, secret) {
  *   RELAY_REGISTRATION_KEY set -> that shared key is required
  *   neither                    -> open relay (fine for personal use: a desktop
  *                                 is only reachable with its 256-bit code)
- * Returns {ok:true, subject} or {ok:false, message, code}.
+ * Returns {ok:true, subject} or {ok:false, message, code}; `expired: true` with
+ * the latter for a token this relay did sign, and that has only run out.
  */
 export async function authorize(env, presented) {
     if (env.RELAY_TOKEN_SECRET) {
-        const claims = await verifyRelayToken(presented, env.RELAY_TOKEN_SECRET);
-        if (!claims) return { ok: false, message: env.RELAY_TOKEN_MESSAGE || 'A valid relay token is required', reason: 'Relay token required', code: 4401 };
-        return { ok: true, subject: String(claims.sub) };
+        const read = await readRelayToken(presented, env.RELAY_TOKEN_SECRET);
+        if (!read || read.expired) {
+            return { ok: false, message: env.RELAY_TOKEN_MESSAGE || 'A valid relay token is required', reason: 'Relay token required', code: 4401, expired: !!read };
+        }
+        return { ok: true, subject: String(read.claims.sub) };
     }
     if (env.RELAY_REGISTRATION_KEY && !safeEqual(presented || '', env.RELAY_REGISTRATION_KEY)) {
         return { ok: false, message: 'Invalid registration key', reason: 'Invalid registration key', code: 4003 };
     }
     return { ok: true, subject: null };
 }
+
+// ---------------------------------------------------------------------------
+// The "no desktop in this tunnel" answer to a phone: a 502. When the desktop
+// did come, with a token of this relay's that has only run out, the phone is
+// told that: "your computer isn't connected" sends people looking at their
+// network, and no network change will ever help (docs/PROTOCOL.md).
+//
+// It says nothing about the account, and only to who dials /c/<token>/. Only
+// a signed token sets it, so nobody without an account of the relay's can put
+// it on a tunnel; a desktop that registers takes it off.
+// ---------------------------------------------------------------------------
+export const SIGN_IN_HEADER = 'x-alma-desktop-sign-in';
+export const SIGN_IN_EXPIRED = 'expired';
+/** A refusal older than this no longer explains why a desktop is away. */
+export const SIGN_IN_MARK_MS = 30 * 24 * 3600 * 1000;
+export const offlineBody = expired =>
+    JSON.stringify(
+        expired
+            ? { error: "The desktop's sign-in to this relay has expired. Sign in again on the computer, in Settings → Remote Access.", code: 'desktop_sign_in_expired' }
+            : { error: 'Desktop is offline or the connect code is invalid' }
+    );
 
 // ---------------------------------------------------------------------------
 // TURN credentials for the phone<->desktop WebRTC stream. The relay only mints
