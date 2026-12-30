@@ -1,12 +1,12 @@
 name: Sync upstream
 
-# 每天 10:00（北京时间）检查上游 yetone/alma-relay 是否有新提交，
+# 每天 09:00（北京时间）检查上游 yetone/alma-relay 是否有新提交，
 # 有则合并到 main，Workers Builds 随后自动部署。
 # 也可在 Actions 页手动点 Run workflow 立即同步一次。
 # 合并冲突时工作流直接失败、不强推，需手动处理。
 on:
   schedule:
-    - cron: "0 2 * * *"
+    - cron: "0 1 * * *"
   workflow_dispatch:
 
 permissions:
