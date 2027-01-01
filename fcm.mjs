@@ -185,9 +185,9 @@ export function validateFcmNotification(n) {
     return null;
 }
 
-/** The FCM v1 request body: data-only, high priority (it is a reply or a question). */
+/** The FCM v1 request body: data-only, high priority (it is a reply or a question) unless it says it can wait. */
 export function fcmMessage(n) {
-    const android = { priority: 'HIGH', ttl: '86400s' };
+    const android = { priority: n.priority === 5 ? 'NORMAL' : 'HIGH', ttl: '86400s' };
     if (typeof n.collapseId === 'string' && n.collapseId) android.collapse_key = n.collapseId.slice(0, 64);
     return { message: { token: n.token, data: n.payload.data, android } };
 }
@@ -222,10 +222,11 @@ export function prepareFcmNotification(n) {
     }
     const dataJson = JSON.stringify(data);
     if (fcmEncoder.encode(dataJson).length > MAX_DATA_BYTES) return { error: 'PayloadTooLarge', body: '' };
+    const priority = n.priority === 5 ? 'NORMAL' : 'HIGH';
     const androidJson =
         typeof n.collapseId === 'string' && n.collapseId
-            ? `{"priority":"HIGH","ttl":"86400s","collapse_key":${JSON.stringify(n.collapseId.slice(0, 64))}}`
-            : '{"priority":"HIGH","ttl":"86400s"}';
+            ? `{"priority":"${priority}","ttl":"86400s","collapse_key":${JSON.stringify(n.collapseId.slice(0, 64))}}`
+            : `{"priority":"${priority}","ttl":"86400s"}`;
     return { error: null, body: `{"message":{"token":${JSON.stringify(n.token)},"data":${dataJson},"android":${androidJson}}}` };
 }
 

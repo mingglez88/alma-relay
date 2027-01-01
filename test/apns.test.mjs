@@ -19,6 +19,16 @@ test('a Live Activity update goes to its own topic', () => {
     assert.equal(h['apns-priority'], '5');
 });
 
+test('a push that only wakes the app is a background one', () => {
+    const head = aps => apnsRequestHeaders('jwt', 'me.yetone.alma', { priority: 5, payload: { aps } });
+    assert.equal(head({ 'content-available': 1 })['apns-push-type'], 'background');
+    assert.equal(head({ 'content-available': 1, badge: 0 })['apns-push-type'], 'alert', 'a number on the icon is seen');
+    assert.equal(head({ 'content-available': 1, alert: { body: 'x' } })['apns-push-type'], 'alert');
+    const h = apnsRequestHeaders('jwt', 'me.yetone.alma', { payload: { aps: { 'content-available': 1 } } });
+    assert.equal(h['apns-priority'], '5', 'Apple refuses a background push at 10');
+    assert.equal(h['apns-topic'], 'me.yetone.alma');
+});
+
 // ── provider token reuse (TooManyProviderTokenUpdates) ──
 
 

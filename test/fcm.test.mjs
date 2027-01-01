@@ -67,6 +67,13 @@ test('a message is data-only, high priority, collapsed like the APNs one', () =>
     assert.equal(m.message.notification, undefined);
 });
 
+test('one that can wait does not wake a sleeping phone', () => {
+    const n = android({ priority: 5 });
+    assert.equal(fcmMessage(n).message.android.priority, 'NORMAL');
+    assert.equal(JSON.parse(prepareFcmNotification(n).body).message.android.priority, 'NORMAL');
+    assert.equal(fcmMessage(android({ priority: 10 })).message.android.priority, 'HIGH');
+});
+
 test('bad Android notifications are refused before reaching Google', () => {
     assert.equal(validateFcmNotification(android({ token: IOS_TOKEN })), 'BadDeviceToken');
     assert.equal(validateFcmNotification(android({ payload: {} })), 'PayloadEmpty');

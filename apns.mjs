@@ -182,13 +182,23 @@ export function prepareNotification(n) {
     return { error: null, body };
 }
 
+/**
+ * Only wakes the app: nothing in it for the user to see. Apple drops one that
+ * goes out as an `alert`, or at priority 10.
+ */
+function isSilent(n) {
+    const aps = n.payload?.aps;
+    return !!aps && aps['content-available'] === 1 && aps.alert === undefined && aps.badge === undefined && aps.sound === undefined;
+}
+
 export function apnsRequestHeaders(token, topic, n) {
+    const silent = n.pushType !== 'liveactivity' && isSilent(n);
     const headers = {
         authorization: `bearer ${token}`,
         // A Live Activity update goes to the app's `.push-type.liveactivity` topic.
         'apns-topic': n.pushType === 'liveactivity' ? `${topic}.push-type.liveactivity` : topic,
-        'apns-push-type': n.pushType === 'liveactivity' ? 'liveactivity' : 'alert',
-        'apns-priority': n.priority === 5 ? '5' : '10',
+        'apns-push-type': n.pushType === 'liveactivity' ? 'liveactivity' : silent ? 'background' : 'alert',
+        'apns-priority': n.priority === 5 || silent ? '5' : '10',
         'content-type': 'application/json',
     };
     if (typeof n.collapseId === 'string' && n.collapseId) headers['apns-collapse-id'] = n.collapseId.slice(0, 64);
